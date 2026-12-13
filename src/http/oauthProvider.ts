@@ -122,7 +122,12 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
       getClient: (clientId) => {
         // Guard against prototype keys such as `__proto__`.
         const client = this.clients.read()[clientId];
-        return client?.client_id === clientId ? client : undefined;
+        if (client?.client_id !== clientId) return undefined;
+        // Secrets never expire here; also covers clients stored while the
+        // SDK's 30-day default was still in effect.
+        return client.client_secret_expires_at
+          ? { ...client, client_secret_expires_at: 0 }
+          : client;
       },
       registerClient: (client) => {
         for (const uri of client.redirect_uris) this.assertRedirectAllowed(uri);
@@ -130,10 +135,12 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
         const now = this.now();
         this.clients.update((all) => {
           for (const [id, stored] of Object.entries(all)) {
-            const idleSince = stored.registered_at ?? 0;
+            // Clients stored before registered_at existed are kept.
+            const registeredAt = stored.registered_at;
             if (
               !stored.authorized_at &&
-              idleSince <= now - CLIENT_IDLE_TTL_MS
+              registeredAt !== undefined &&
+              registeredAt <= now - CLIENT_IDLE_TTL_MS
             ) {
               delete all[id];
             }

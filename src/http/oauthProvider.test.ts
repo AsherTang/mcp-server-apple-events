@@ -349,3 +349,32 @@ describe('resource limits', () => {
     expect(() => provider.checkState()).toThrow(/tokens\.json/);
   });
 });
+
+it('keeps clients registered before timestamps were recorded', async () => {
+  const { provider, make, dataDir, advance } = setup();
+  await register(provider);
+  const file = join(dataDir, 'clients.json');
+  const legacy = JSON.parse(readFileSync(file, 'utf8'));
+  for (const c of Object.values(legacy) as Record<string, unknown>[])
+    delete c.registered_at;
+  writeFileSync(file, JSON.stringify(legacy));
+  const fresh = make();
+  advance(25 * 60 * 60 * 1000);
+  await register(fresh);
+  expect(Object.keys(JSON.parse(readFileSync(file, 'utf8')))).toHaveLength(2);
+});
+
+it('treats stored client secrets as non-expiring', async () => {
+  const { provider } = setup();
+  const client = await provider.clientsStore.registerClient!({
+    client_id: 'legacy-secret',
+    client_id_issued_at: 1,
+    client_secret: 's3cret',
+    client_secret_expires_at: 1_000,
+    redirect_uris: [CALLBACK],
+  } as OAuthClientInformationFull);
+  expect(
+    (await provider.clientsStore.getClient(client.client_id))
+      ?.client_secret_expires_at,
+  ).toBe(0);
+});
