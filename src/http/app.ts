@@ -10,7 +10,7 @@ import {
   mcpAuthRouter,
 } from '@modelcontextprotocol/sdk/server/auth/router.js';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
-import type { Express } from 'express';
+import type { ErrorRequestHandler, Express } from 'express';
 import { createServer } from '../server/server.js';
 import type { ConnectorConfig } from './config.js';
 import { McpSessions } from './mcpSessions.js';
@@ -24,7 +24,12 @@ export interface ConnectorAppDeps {
   passkeys: PasskeyService;
   browserBundlePath: string;
   serverInfo: { name: string; version: string };
+  /** Error sink (default: timestamped line on stderr, i.e. the LaunchAgent log). */
+  log?: (line: string) => void;
 }
+
+const defaultLog = (line: string) =>
+  process.stderr.write(`${new Date().toISOString()} ${line}\n`);
 
 export function createConnectorApp(deps: ConnectorAppDeps): {
   app: Express;
@@ -53,6 +58,9 @@ export function createConnectorApp(deps: ConnectorAppDeps): {
       resourceServerUrl: mcpUrl,
       scopesSupported: ['mcp'],
       resourceName: 'Apple Events (Reminders & Calendar)',
+      // The SDK default expires client secrets after 30 days, which would
+      // break a connector that keeps refreshing its tokens.
+      clientRegistrationOptions: { clientSecretExpirySeconds: 0 },
     }),
   );
 
@@ -78,6 +86,23 @@ export function createConnectorApp(deps: ConnectorAppDeps): {
     }),
     sessions.handle,
   );
+
+  // Log every unhandled error and answer with a generic body: no stack traces
+  // or local paths ever reach the internet, whatever NODE_ENV is.
+  const log = deps.log ?? defaultLog;
+  const onError: ErrorRequestHandler = (err, req, res, next) => {
+    const status = Number(err?.status ?? err?.statusCode) || 500;
+    log(`${req.method} ${req.path} failed (${status}): ${err?.stack ?? err}`);
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const clientError = status >= 400 && status < 500;
+    res
+      .status(clientError ? status : 500)
+      .json({ error: clientError ? 'invalid_request' : 'server_error' });
+  };
+  app.use(onError);
 
   return { app, sessions, close: () => sessions.closeAll() };
 }

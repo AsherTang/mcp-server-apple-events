@@ -61,7 +61,7 @@ Claude → 设置 → 连接器 → 添加自定义连接器：
 |---|---|
 | 查看日志 | `tail -f ~/Library/Logs/apple-events-connector.log` |
 | 查看 passkey | `pnpm connector:passkeys` |
-| 删除 passkey | `pnpm connector:passkeys remove <id>` |
+| 删除 passkey（同时撤销所有令牌，Claude 需重新登录） | `pnpm connector:passkeys remove <id>` |
 | 让所有已登录的 Claude 失效 | `pnpm connector:revoke-tokens` |
 | 重启服务 | `launchctl kickstart -k gui/$UID/com.ashertang.apple-events-connector` |
 | 健康检查 | `curl https://ex-mac-mini.tail15d049.ts.net/healthz` |
@@ -91,6 +91,7 @@ Claude → 设置 → 连接器 → 添加自定义连接器：
 ## 安全模型
 
 - 服务只监听 127.0.0.1，公网流量只能经过 Funnel 进来。Host 头只接受公网域名和 localhost。
+- passkey 相关接口按 IP 限流（每分钟 30 次），内存中的待处理请求、注册客户端数量都有上限；从未完成登录的客户端 24 小时后自动清理。
 - `/mcp` 必须带有效的 Bearer 令牌。令牌只能通过 passkey 登录拿到，passkey 要求用户验证（Touch ID 或 1Password 解锁）。
 - 动态注册的客户端，回调地址只能指向 claude.ai / claude.com（或本机）。
 - 日历和提醒的内容会被当作不可信数据交给 Claude，与原版行为一致。

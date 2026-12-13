@@ -5,6 +5,7 @@
  */
 
 import express, { type Response, type Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
 import type { ConnectorOAuthProvider } from './oauthProvider.js';
 import { enrollPage, loginPage, messagePage } from './pages.js';
 import type { PasskeyService } from './passkeys.js';
@@ -23,6 +24,8 @@ export interface PasskeyRouterDeps {
   >;
   /** Absolute path of @simplewebauthn/browser's UMD bundle. */
   browserBundlePath: string;
+  /** Per-IP limit for /passkey/* (default 30 requests per minute). */
+  rateLimit?: { windowMs: number; limit: number };
 }
 
 const EXPIRED = '登录请求已过期或无效。请回到 Claude，重新连接这个连接器。';
@@ -50,6 +53,16 @@ const str = (value: unknown): string =>
 export function passkeyRouter(deps: PasskeyRouterDeps): Router {
   const { provider, passkeys } = deps;
   const router = express.Router();
+  router.use(
+    '/passkey',
+    rateLimit({
+      windowMs: deps.rateLimit?.windowMs ?? 60_000,
+      limit: deps.rateLimit?.limit ?? 30,
+      standardHeaders: 'draft-7',
+      legacyHeaders: false,
+      message: { error: '请求太频繁，请稍后再试。' },
+    }),
+  );
   router.use('/passkey', express.json({ limit: '64kb' }));
 
   router.get('/static/webauthn.js', (_req, res) => {

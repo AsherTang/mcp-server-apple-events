@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -8,7 +8,11 @@ import {
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type { OAuthClientInformationFull } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { Response } from 'express';
-import { ConnectorOAuthProvider } from './oauthProvider.js';
+import {
+  ConnectorOAuthProvider,
+  MAX_CLIENTS,
+  MAX_PENDING_REQUESTS,
+} from './oauthProvider.js';
 
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 
@@ -302,5 +306,46 @@ describe('tokens', () => {
     await expect(
       provider.verifyAccessToken(tokens.access_token),
     ).rejects.toBeInstanceOf(InvalidTokenError);
+  });
+});
+
+describe('resource limits', () => {
+  it('evicts the oldest pending requests beyond the cap', async () => {
+    const { provider } = setup();
+    const client = await register(provider);
+    const first = await authorize(provider, client);
+    for (let i = 0; i < MAX_PENDING_REQUESTS; i++)
+      await authorize(provider, client);
+    expect(provider.getPendingRequest(first)).toBeUndefined();
+  });
+
+  it('drops clients that never authorized after a day', async () => {
+    const { provider, advance } = setup();
+    const idle = await register(provider);
+    const used = await register(provider);
+    await issueTokens(provider, used);
+    advance(25 * 60 * 60 * 1000);
+    await register(provider);
+    expect(
+      await provider.clientsStore.getClient(idle.client_id),
+    ).toBeUndefined();
+    expect(await provider.clientsStore.getClient(used.client_id)).toBeDefined();
+  });
+
+  it('refuses registration once the client cap is reached', async () => {
+    const { provider } = setup();
+    for (let i = 0; i < MAX_CLIENTS; i++) await register(provider);
+    await expect(register(provider)).rejects.toThrow(/too many/i);
+  });
+
+  it('ignores prototype keys as client ids', async () => {
+    const { provider } = setup();
+    expect(await provider.clientsStore.getClient('__proto__')).toBeUndefined();
+  });
+
+  it('validates its state files', () => {
+    const { provider, dataDir } = setup();
+    writeFileSync(join(dataDir, 'tokens.json'), '{broken');
+    expect(() => provider.checkState()).toThrow(/tokens\.json/);
   });
 });

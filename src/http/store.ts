@@ -54,14 +54,26 @@ export class JsonStore<T> {
   private load(): T {
     if (!existsSync(this.path)) return this.empty();
     const text = readFileSync(this.path, 'utf8');
+    let parsed: unknown;
     try {
-      return JSON.parse(text) as T;
+      parsed = JSON.parse(text);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(
         `State file ${this.file} is corrupt (${detail}); fix or remove ${this.path}`,
       );
     }
+    const wantArray = Array.isArray(this.empty());
+    if (
+      parsed === null ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) !== wantArray
+    ) {
+      throw new Error(
+        `State file ${this.file} has an unexpected shape; fix or remove ${this.path}`,
+      );
+    }
+    return parsed as T;
   }
 
   private write(value: T): void {

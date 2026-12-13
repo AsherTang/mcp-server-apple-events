@@ -51,6 +51,8 @@ interface Flow {
 
 export const ENROLL_TTL_MS = 10 * 60 * 1000;
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+/** Login options are reachable from the internet; bound the challenge map. */
+export const MAX_FLOWS = 100;
 const USER_NAME = 'owner';
 // Stable user handle: one owner, so every passkey belongs to the same user.
 const USER_ID = new TextEncoder().encode('apple-events-connector-owner');
@@ -220,6 +222,12 @@ export class PasskeyService {
     }
   }
 
+  /** Parses every state file; throws a descriptive error if one is broken. */
+  checkState(): void {
+    this.credentials.read();
+    this.enrollTokens.read();
+  }
+
   list(): StoredPasskey[] {
     return this.credentials.read();
   }
@@ -240,6 +248,9 @@ export class PasskeyService {
     const now = this.now();
     for (const [id, flow] of this.flows) {
       if (flow.expiresAt <= now) this.flows.delete(id);
+    }
+    while (this.flows.size >= MAX_FLOWS) {
+      this.flows.delete(this.flows.keys().next().value as string);
     }
     const flowId = randomBytes(16).toString('base64url');
     this.flows.set(flowId, {

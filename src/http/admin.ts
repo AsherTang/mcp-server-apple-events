@@ -45,8 +45,17 @@ switch (command) {
   }
   case 'passkeys': {
     if (args[0] === 'remove' && args[1]) {
+      if (!passkeys.remove(args[1])) {
+        out(`没有找到 ${args[1]}`);
+        break;
+      }
+      // Tokens issued with the removed passkey would otherwise live on.
+      const revoked = new ConnectorOAuthProvider({
+        dataDir: config.dataDir,
+        allowedRedirectHosts: config.allowedRedirectHosts,
+      }).revokeAllTokens();
       out(
-        passkeys.remove(args[1]) ? `已删除 ${args[1]}` : `没有找到 ${args[1]}`,
+        `已删除 ${args[1]}，并撤销了 ${revoked} 个令牌（Claude 需要用剩下的 passkey 重新登录）。`,
       );
       break;
     }

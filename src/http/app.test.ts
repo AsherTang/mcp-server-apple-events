@@ -15,8 +15,10 @@ let server: Server;
 let base: string;
 let provider: ConnectorOAuthProvider;
 let closeApp: () => Promise<void>;
+let logged: string[];
 
 beforeEach(async () => {
+  logged = [];
   const dataDir = mkdtempSync(join(tmpdir(), 'app-'));
   // Listen first so publicUrl can carry the real port.
   const { createServer } = await import('node:http');
@@ -43,6 +45,7 @@ beforeEach(async () => {
     passkeys: {} as PasskeyService,
     browserBundlePath: __filename,
     serverInfo: { name: 'test-server', version: '0.0.0' },
+    log: (line: string) => logged.push(line),
   });
   closeApp = close;
   server.on('request', app);
@@ -243,4 +246,31 @@ it('rejects a foreign Host header', async () => {
     ).end();
   });
   expect(status).toBe(403);
+});
+
+it('never expires client secrets for confidential clients', async () => {
+  const reg = await fetch(`${base}/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uris: [CALLBACK],
+      token_endpoint_auth_method: 'client_secret_post',
+    }),
+  });
+  const client = await reg.json();
+  expect(client.client_secret).toBeTruthy();
+  expect(client.client_secret_expires_at).toBe(0);
+});
+
+it('answers malformed requests without leaking stack traces and logs the error', async () => {
+  const res = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer x' },
+    body: '{not json',
+  });
+  expect(res.status).toBe(400);
+  const text = await res.text();
+  expect(text).not.toMatch(/\bat .*\.(js|ts):\d+/);
+  expect(text).not.toContain('/Volumes/');
+  expect(logged.join('\n')).toMatch(/SyntaxError/);
 });

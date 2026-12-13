@@ -64,3 +64,18 @@ describe('JsonStore', () => {
     );
   });
 });
+
+describe('JsonStore shape check', () => {
+  it('refuses valid JSON of the wrong shape', () => {
+    const dir = join(mkdtempSync(join(tmpdir(), 'store-')), 'data');
+    new JsonStore<Data>(dir, 'tokens.json', empty).update(() => {});
+    writeFileSync(join(dir, 'tokens.json'), 'null');
+    expect(() => new JsonStore<Data>(dir, 'tokens.json', empty).read()).toThrow(
+      /tokens\.json/,
+    );
+    writeFileSync(join(dir, 'tokens.json'), '[]');
+    expect(() => new JsonStore<Data>(dir, 'tokens.json', empty).read()).toThrow(
+      /tokens\.json/,
+    );
+  });
+});

@@ -1,7 +1,7 @@
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PasskeyService, type WebAuthnLib } from './passkeys.js';
+import { MAX_FLOWS, PasskeyService, type WebAuthnLib } from './passkeys.js';
 
 const fakeLib = () => {
   const lib = {
@@ -234,5 +234,28 @@ describe('management', () => {
     expect(service.remove('cred-1')).toBe(true);
     expect(service.remove('cred-1')).toBe(false);
     expect(service.list()).toEqual([]);
+  });
+});
+
+describe('resource limits', () => {
+  it('evicts the oldest challenges beyond the cap', async () => {
+    const { service } = setup();
+    await enroll(service);
+    const { flowId } = await service.authenticationOptions();
+    for (let i = 0; i < MAX_FLOWS; i++) await service.authenticationOptions();
+    expect(
+      await service.finishAuthentication(flowId, { id: 'cred-1' } as never),
+    ).toBe(false);
+  });
+
+  it('validates its state files', () => {
+    const { service } = setup();
+    expect(() => service.checkState()).not.toThrow();
+  });
+
+  it('removing a passkey is reported so callers can revoke tokens', async () => {
+    const { service } = setup();
+    await enroll(service);
+    expect(service.remove('cred-1')).toBe(true);
   });
 });

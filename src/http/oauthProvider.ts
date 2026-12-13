@@ -15,6 +15,7 @@ import {
   InvalidGrantError,
   InvalidRequestError,
   InvalidTokenError,
+  TooManyRequestsError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 import type {
   AuthorizationParams,
@@ -35,6 +36,11 @@ export const CODE_TTL_MS = 5 * 60 * 1000;
 export const ACCESS_TTL_MS = 60 * 60 * 1000;
 export const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const DEFAULT_SCOPES = ['mcp'];
+/** Registration is open to the internet; keep every unauthenticated store bounded. */
+export const MAX_PENDING_REQUESTS = 100;
+export const MAX_CLIENTS = 200;
+/** Clients that never completed a passkey login are dropped after this. */
+export const CLIENT_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface PendingRequest {
   clientId: string;
@@ -68,7 +74,11 @@ interface TokenFile {
   refresh: Record<string, TokenRecord>;
 }
 
-type ClientFile = Record<string, OAuthClientInformationFull>;
+type StoredClient = OAuthClientInformationFull & {
+  registered_at?: number;
+  authorized_at?: number;
+};
+type ClientFile = Record<string, StoredClient>;
 
 const randomToken = (): string => randomBytes(32).toString('base64url');
 const hash = (token: string): string =>
@@ -109,12 +119,29 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
 
   get clientsStore(): OAuthRegisteredClientsStore {
     return {
-      getClient: (clientId) => this.clients.read()[clientId],
+      getClient: (clientId) => {
+        // Guard against prototype keys such as `__proto__`.
+        const client = this.clients.read()[clientId];
+        return client?.client_id === clientId ? client : undefined;
+      },
       registerClient: (client) => {
         for (const uri of client.redirect_uris) this.assertRedirectAllowed(uri);
         const full = client as OAuthClientInformationFull;
+        const now = this.now();
         this.clients.update((all) => {
-          all[full.client_id] = full;
+          for (const [id, stored] of Object.entries(all)) {
+            const idleSince = stored.registered_at ?? 0;
+            if (
+              !stored.authorized_at &&
+              idleSince <= now - CLIENT_IDLE_TTL_MS
+            ) {
+              delete all[id];
+            }
+          }
+          if (Object.keys(all).length >= MAX_CLIENTS) {
+            throw new TooManyRequestsError('Too many registered clients');
+          }
+          all[full.client_id] = { ...full, registered_at: now };
         });
         return full;
       },
@@ -145,6 +172,10 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
     res: Response,
   ): Promise<void> {
     this.sweep();
+    while (this.pending.size >= MAX_PENDING_REQUESTS) {
+      const oldest = this.pending.keys().next().value as string;
+      this.pending.delete(oldest);
+    }
     const id = randomToken();
     this.pending.set(id, {
       clientId: client.client_id,
@@ -259,6 +290,13 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
       scopes: grant.scopes,
       resource: grant.resource,
     };
+    const client = this.clients.read()[grant.clientId];
+    if (client && !client.authorized_at) {
+      this.clients.update((all) => {
+        const target = all[grant.clientId];
+        if (target) target.authorized_at = now;
+      });
+    }
     this.tokens.update((file) => {
       this.prune(file, now);
       file.access[hash(access)] = { ...base, expiresAt: now + ACCESS_TTL_MS };
@@ -300,6 +338,12 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
         if (bucket[key]?.clientId === client.client_id) delete bucket[key];
       }
     });
+  }
+
+  /** Parses every state file; throws a descriptive error if one is broken. */
+  checkState(): void {
+    this.clients.read();
+    this.tokens.read();
   }
 
   /** Drops every token. Returns how many were removed. */

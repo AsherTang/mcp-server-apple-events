@@ -36,8 +36,9 @@ try {
     origin: config.publicUrl.origin,
     lib: realWebAuthn,
   });
-  // Fail fast on corrupt state instead of at the first login.
-  passkeys.list();
+  // Fail fast on corrupt state instead of at the first request.
+  provider.checkState();
+  passkeys.checkState();
 
   const { app, close } = createConnectorApp({
     config,
@@ -48,6 +49,7 @@ try {
       'node_modules/@simplewebauthn/browser/dist/bundle/index.umd.min.js',
     ),
     serverInfo: { name: pkg.name, version: pkg.version },
+    log,
   });
 
   const server = app.listen(config.port, config.host, () => {

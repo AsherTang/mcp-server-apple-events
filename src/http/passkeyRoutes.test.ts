@@ -167,3 +167,32 @@ it('serves the browser bundle', async () => {
   expect(res.status).toBe(200);
   expect(res.headers.get('content-type')).toContain('javascript');
 });
+
+it('rate limits the passkey endpoints per client', async () => {
+  const app = express();
+  app.use(
+    passkeyRouter({
+      ...makeDeps(),
+      browserBundlePath: __filename,
+      rateLimit: { windowMs: 60_000, limit: 3 },
+    }),
+  );
+  const limited = await new Promise<Server>((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const url = `http://127.0.0.1:${(limited.address() as AddressInfo).port}/passkey/login/options`;
+  const statuses: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    statuses.push(
+      (
+        await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: '{"req":"good"}',
+        })
+      ).status,
+    );
+  }
+  await new Promise<void>((resolve) => limited.close(() => resolve()));
+  expect(statuses).toEqual([200, 200, 200, 429]);
+});
