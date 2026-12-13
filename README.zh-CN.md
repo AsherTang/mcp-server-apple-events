@@ -4,6 +4,8 @@
 
 [English](README.md) | **简体中文**
 
+> **本 fork 新增：** 作为 Claude 自定义连接器（远程 MCP + passkey 登录）运行，见 [docs/connector.zh-CN.md](docs/connector.zh-CN.md)。
+
 一个为 macOS 提供原生 Apple Reminders 与 Calendar 集成的 Model Context Protocol (MCP) 服务器，基于 EventKit 框架。通过标准化接口暴露提醒事项、列表、子任务与日历事件，支持完整 CRUD 操作。
 
 EventKit 后端为独立的 [`event`](https://github.com/FradSer/event) Swift CLI，以 git submodule 形式 vendor，在 `pnpm install` 时构建为 `bin/event`，无需另行 `brew install`。v1.5.0 后端切换及 `event` 尚未暴露的写入字段列表见 [docs/migration-to-event-cli.md](docs/migration-to-event-cli.md)。

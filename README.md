@@ -4,6 +4,8 @@
 
 English | [简体中文](README.zh-CN.md)
 
+> **This fork adds:** a remote MCP endpoint (Streamable HTTP + passkey-backed OAuth) for use as a Claude custom connector. See [docs/connector.zh-CN.md](docs/connector.zh-CN.md).
+
 A Model Context Protocol (MCP) server providing native integration with Apple Reminders and Calendar on macOS via the EventKit framework. Exposes reminders, lists, subtasks, and calendar events through a standardized interface with full CRUD operations.
 
 The EventKit backend is the standalone [`event`](https://github.com/FradSer/event) Swift CLI, vendored as a git submodule and built into `bin/event` during `pnpm install` — no separate `brew install` required. See [docs/migration-to-event-cli.md](docs/migration-to-event-cli.md) for the v1.5.0 backend swap and the list of write fields not yet exposed by `event`.
