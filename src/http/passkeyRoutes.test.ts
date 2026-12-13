@@ -1,0 +1,169 @@
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import express from 'express';
+import type { ConnectorOAuthProvider } from './oauthProvider.js';
+import { passkeyRouter } from './passkeyRoutes.js';
+import type { PasskeyService } from './passkeys.js';
+
+const pendingReq = {
+  clientId: 'c1',
+  clientName: 'Claude <b>',
+  redirectUri: 'https://claude.ai/cb',
+  codeChallenge: 'x',
+  scopes: ['mcp'],
+  expiresAt: Infinity,
+};
+
+function makeDeps() {
+  const provider = {
+    getPendingRequest: jest.fn((id: string) =>
+      id === 'good' ? pendingReq : undefined,
+    ),
+    completeAuthorization: jest.fn(
+      () => 'https://claude.ai/cb?code=abc&state=s',
+    ),
+  };
+  const passkeys = {
+    authenticationOptions: jest.fn(async () => ({
+      options: { challenge: 'c' },
+      flowId: 'f1',
+    })),
+    finishAuthentication: jest.fn(async () => true),
+    registrationOptions: jest.fn(async (token: string) => {
+      if (token !== 'tok')
+        throw new Error('Enrollment link is invalid or expired');
+      return { options: { challenge: 'r' }, flowId: 'f2' };
+    }),
+    finishRegistration: jest.fn(async () => ({ id: 'cred', name: 'iPhone' })),
+  };
+  return {
+    provider: provider as unknown as ConnectorOAuthProvider & typeof provider,
+    passkeys: passkeys as unknown as PasskeyService & typeof passkeys,
+  };
+}
+
+let server: Server;
+let base: string;
+let deps: ReturnType<typeof makeDeps>;
+
+beforeEach(async () => {
+  deps = makeDeps();
+  const app = express();
+  app.use(passkeyRouter({ ...deps, browserBundlePath: __filename }));
+  await new Promise<void>((resolve) => {
+    server = app.listen(0, '127.0.0.1', () => resolve());
+  });
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterEach(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+const post = (path: string, body: unknown) =>
+  fetch(base + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+
+describe('login', () => {
+  it('shows an expiry page for an unknown request', async () => {
+    const res = await fetch(`${base}/passkey/login?req=gone`);
+    expect(res.status).toBe(400);
+    expect(await res.text()).toContain('已过期');
+  });
+
+  it('renders the login page with an escaped client name and no-store', async () => {
+    const res = await fetch(`${base}/passkey/login?req=good`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('cache-control')).toContain('no-store');
+    expect(res.headers.get('content-security-policy')).toContain(
+      "default-src 'self'",
+    );
+    const html = await res.text();
+    expect(html).toContain('Claude &lt;b&gt;');
+    expect(html).not.toContain('Claude <b>');
+  });
+
+  it('returns options for a live request only', async () => {
+    expect((await post('/passkey/login/options', { req: 'gone' })).status).toBe(
+      400,
+    );
+    const res = await post('/passkey/login/options', { req: 'good' });
+    expect(await res.json()).toEqual({
+      options: { challenge: 'c' },
+      flowId: 'f1',
+    });
+  });
+
+  it('returns the Claude redirect after a verified passkey', async () => {
+    const res = await post('/passkey/login/verify', {
+      req: 'good',
+      flowId: 'f1',
+      response: { id: 'cred' },
+    });
+    expect(res.status).toBe(200);
+    expect((await res.json()).redirect).toContain('code=abc');
+    expect(deps.provider.completeAuthorization).toHaveBeenCalledWith('good');
+  });
+
+  it('rejects a failed passkey without consuming the request', async () => {
+    deps.passkeys.finishAuthentication.mockResolvedValueOnce(false);
+    const res = await post('/passkey/login/verify', {
+      req: 'good',
+      flowId: 'f1',
+      response: {},
+    });
+    expect(res.status).toBe(401);
+    expect(deps.provider.completeAuthorization).not.toHaveBeenCalled();
+  });
+
+  it('rejects verify for an expired request', async () => {
+    const res = await post('/passkey/login/verify', {
+      req: 'gone',
+      flowId: 'f1',
+      response: {},
+    });
+    expect(res.status).toBe(400);
+    expect(deps.passkeys.finishAuthentication).not.toHaveBeenCalled();
+  });
+});
+
+describe('enrollment', () => {
+  it('renders the enrollment page without leaking the referrer', async () => {
+    const res = await fetch(`${base}/passkey/enroll?token=tok`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+
+  it('rejects a bad token', async () => {
+    const res = await post('/passkey/enroll/options', { token: 'bad' });
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toMatch(/expired/);
+  });
+
+  it('registers with a good token', async () => {
+    const opts = await post('/passkey/enroll/options', { token: 'tok' });
+    expect((await opts.json()).flowId).toBe('f2');
+    const res = await post('/passkey/enroll/verify', {
+      flowId: 'f2',
+      response: {},
+    });
+    expect(await res.json()).toEqual({ ok: true, name: 'iPhone' });
+  });
+
+  it('reports a failed registration', async () => {
+    deps.passkeys.finishRegistration.mockRejectedValueOnce(
+      new Error('Passkey registration failed'),
+    );
+    const res = await post('/passkey/enroll/verify', {
+      flowId: 'f2',
+      response: {},
+    });
+    expect(res.status).toBe(400);
+  });
+});
+
+it('serves the browser bundle', async () => {
+  const res = await fetch(`${base}/static/webauthn.js`);
+  expect(res.status).toBe(200);
+  expect(res.headers.get('content-type')).toContain('javascript');
+});
