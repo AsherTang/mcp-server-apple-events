@@ -1,0 +1,83 @@
+/**
+ * http/app.ts
+ * Express app for the remote connector: OAuth (SDK router + our provider),
+ * passkey pages, and the bearer-protected Streamable HTTP MCP endpoint.
+ */
+
+import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
+import {
+  getOAuthProtectedResourceMetadataUrl,
+  mcpAuthRouter,
+} from '@modelcontextprotocol/sdk/server/auth/router.js';
+import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
+import type { Express } from 'express';
+import { createServer } from '../server/server.js';
+import type { ConnectorConfig } from './config.js';
+import { McpSessions } from './mcpSessions.js';
+import type { ConnectorOAuthProvider } from './oauthProvider.js';
+import { passkeyRouter } from './passkeyRoutes.js';
+import type { PasskeyService } from './passkeys.js';
+
+export interface ConnectorAppDeps {
+  config: ConnectorConfig;
+  provider: ConnectorOAuthProvider;
+  passkeys: PasskeyService;
+  browserBundlePath: string;
+  serverInfo: { name: string; version: string };
+}
+
+export function createConnectorApp(deps: ConnectorAppDeps): {
+  app: Express;
+  sessions: McpSessions;
+  close(): Promise<void>;
+} {
+  const { config, provider } = deps;
+  const app = createMcpExpressApp({
+    host: config.host,
+    allowedHosts: [config.publicUrl.hostname, 'localhost', '127.0.0.1'],
+  });
+  // Funnel terminates TLS locally and forwards from loopback; trust it so
+  // rate limits key on the real client address.
+  app.set('trust proxy', 'loopback');
+
+  const mcpUrl = new URL('/mcp', config.publicUrl);
+
+  app.get('/healthz', (_req, res) => {
+    res.json({ ok: true });
+  });
+
+  app.use(
+    mcpAuthRouter({
+      provider,
+      issuerUrl: new URL(config.publicUrl.origin),
+      resourceServerUrl: mcpUrl,
+      scopesSupported: ['mcp'],
+      resourceName: 'Apple Events (Reminders & Calendar)',
+    }),
+  );
+
+  app.use(
+    passkeyRouter({
+      provider,
+      passkeys: deps.passkeys,
+      browserBundlePath: deps.browserBundlePath,
+    }),
+  );
+
+  const sessions = new McpSessions(() =>
+    createServer({
+      ...deps.serverInfo,
+      requireWriteConfirmation: config.requireWriteConfirmation,
+    }),
+  );
+  app.all(
+    '/mcp',
+    requireBearerAuth({
+      verifier: provider,
+      resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
+    }),
+    sessions.handle,
+  );
+
+  return { app, sessions, close: () => sessions.closeAll() };
+}
