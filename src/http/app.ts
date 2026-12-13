@@ -69,6 +69,7 @@ export function createConnectorApp(deps: ConnectorAppDeps): {
       provider,
       passkeys: deps.passkeys,
       browserBundlePath: deps.browserBundlePath,
+      audit: deps.log ?? defaultLog,
     }),
   );
 

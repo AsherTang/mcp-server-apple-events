@@ -196,3 +196,36 @@ it('rate limits the passkey endpoints per client', async () => {
   await new Promise<void>((resolve) => limited.close(() => resolve()));
   expect(statuses).toEqual([200, 200, 200, 429]);
 });
+
+it('writes an audit line with the client IP for login outcomes', async () => {
+  const lines: string[] = [];
+  const d = makeDeps();
+  d.passkeys.finishAuthentication.mockResolvedValueOnce(false);
+  const app = express();
+  app.use(
+    passkeyRouter({
+      ...d,
+      browserBundlePath: __filename,
+      audit: (l: string) => lines.push(l),
+    }),
+  );
+  const s = await new Promise<Server>((resolve) => {
+    const srv = app.listen(0, '127.0.0.1', () => resolve(srv));
+  });
+  const u = `http://127.0.0.1:${(s.address() as AddressInfo).port}/passkey/login/verify`;
+  const send = (req: string) =>
+    fetch(u, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ req, flowId: 'f', response: {} }),
+    });
+  await send('good');
+  await send('good');
+  await send('gone');
+  await new Promise<void>((resolve) => s.close(() => resolve()));
+  expect(lines).toEqual([
+    expect.stringMatching(/passkey login failed from 127\.0\.0\.1/),
+    expect.stringMatching(/passkey login ok from 127\.0\.0\.1 for Claude <b>/),
+    expect.stringMatching(/passkey login on expired request from 127\.0\.0\.1/),
+  ]);
+});

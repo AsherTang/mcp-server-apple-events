@@ -26,6 +26,8 @@ export interface PasskeyRouterDeps {
   browserBundlePath: string;
   /** Per-IP limit for /passkey/* (default 30 requests per minute). */
   rateLimit?: { windowMs: number; limit: number };
+  /** Security audit sink for login outcomes (default: no-op). */
+  audit?: (line: string) => void;
 }
 
 const EXPIRED = '登录请求已过期或无效。请回到 Claude，重新连接这个连接器。';
@@ -52,6 +54,7 @@ const str = (value: unknown): string =>
 
 export function passkeyRouter(deps: PasskeyRouterDeps): Router {
   const { provider, passkeys } = deps;
+  const audit = deps.audit ?? (() => {});
   const router = express.Router();
   router.use(
     '/passkey',
@@ -94,7 +97,9 @@ export function passkeyRouter(deps: PasskeyRouterDeps): Router {
 
   router.post('/passkey/login/verify', async (req, res) => {
     const reqId = str(req.body?.req);
-    if (!provider.getPendingRequest(reqId)) {
+    const pending = provider.getPendingRequest(reqId);
+    if (!pending) {
+      audit(`passkey login on expired request from ${req.ip}`);
       jsonError(res, 400, EXPIRED);
       return;
     }
@@ -103,12 +108,15 @@ export function passkeyRouter(deps: PasskeyRouterDeps): Router {
       req.body?.response,
     );
     if (!ok) {
+      audit(`passkey login failed from ${req.ip}`);
       jsonError(res, 401, 'passkey 验证失败，请重试。');
       return;
     }
-    res.set('Cache-Control', 'no-store').json({
-      redirect: provider.completeAuthorization(reqId),
-    });
+    const redirect = provider.completeAuthorization(reqId);
+    audit(
+      `passkey login ok from ${req.ip} for ${pending.clientName ?? pending.clientId}`,
+    );
+    res.set('Cache-Control', 'no-store').json({ redirect });
   });
 
   router.get('/passkey/enroll', (req, res) => {
