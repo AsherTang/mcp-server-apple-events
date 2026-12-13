@@ -135,14 +135,19 @@ say "Connector is up on 127.0.0.1:$PORT"
 if ! "$TAILSCALE" status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; sys.exit(0 if any(k == "funnel" or k.endswith("/funnel") for k in (s.get("CapMap") or {})) else 1)'; then
   die "Funnel is not enabled for this tailnet. Run: \"$TAILSCALE\" funnel $PORT  and open the link it prints, then re-run this script."
 fi
-if "$TAILSCALE" funnel status 2>/dev/null | grep -q "127.0.0.1:$PORT"; then
+# Capture output first: grep -q/-m1 exits early, and under pipefail the
+# writer's SIGPIPE would make the whole pipeline look like a failure.
+FUNNEL_STATUS="$("$TAILSCALE" funnel status 2>/dev/null || true)"
+if [[ "$FUNNEL_STATUS" == *"127.0.0.1:$PORT"* ]]; then
   say "Funnel already routes to port $PORT"
 elif ! "$TAILSCALE" funnel --bg "$PORT" >/dev/null 2>&1; then
   # The Mac app only lets admins/operators change serve config.
   die "Could not configure Funnel (needs an admin account). From an admin account run once:
   sudo \"$TAILSCALE\" funnel --bg $PORT"
 fi
-say "Funnel: $("$TAILSCALE" funnel status 2>/dev/null | grep -m1 https || echo on)"
+FUNNEL_STATUS="$("$TAILSCALE" funnel status 2>/dev/null || true)"
+FUNNEL_LINE="$(printf '%s\n' "$FUNNEL_STATUS" | grep -m1 'https://' || true)"
+say "Funnel: ${FUNNEL_LINE:-on}"
 
 say "Connector URL for Claude: ${PUBLIC_URL%/}/mcp"
 say "Logs: $LOG"
