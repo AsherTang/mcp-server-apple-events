@@ -38,9 +38,9 @@ describe('JsonStore', () => {
   it('refuses to load a corrupt file', () => {
     new JsonStore<Data>(dir, 'clients.json', empty).update(() => {});
     writeFileSync(join(dir, 'clients.json'), '{nope');
-    expect(() => new JsonStore<Data>(dir, 'clients.json', empty).read()).toThrow(
-      /clients\.json/,
-    );
+    expect(() =>
+      new JsonStore<Data>(dir, 'clients.json', empty).read(),
+    ).toThrow(/clients\.json/);
   });
 
   it('sees changes written by another instance when cache is off', () => {
@@ -59,8 +59,8 @@ describe('JsonStore', () => {
       d.items.push('z');
     });
     expect(cached.read().items).toEqual([]);
-    expect(JSON.parse(readFileSync(join(dir, 'a.json'), 'utf8')).items).toEqual([
-      'z',
-    ]);
+    expect(JSON.parse(readFileSync(join(dir, 'a.json'), 'utf8')).items).toEqual(
+      ['z'],
+    );
   });
 });

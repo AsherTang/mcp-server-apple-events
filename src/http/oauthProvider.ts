@@ -1,0 +1,334 @@
+/**
+ * http/oauthProvider.ts
+ * Single-owner OAuth 2.1 authorization server for the remote connector.
+ *
+ * The SDK's `mcpAuthRouter` owns the protocol (metadata, DCR, PKCE checks,
+ * error responses); this class owns state. `authorize` does not decide on its
+ * own: it parks the request and sends the browser to the passkey login page,
+ * which calls `completeAuthorization` once a passkey assertion verifies.
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import type { OAuthRegisteredClientsStore } from '@modelcontextprotocol/sdk/server/auth/clients.js';
+import {
+  InvalidClientMetadataError,
+  InvalidGrantError,
+  InvalidRequestError,
+  InvalidTokenError,
+} from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import type {
+  AuthorizationParams,
+  OAuthServerProvider,
+} from '@modelcontextprotocol/sdk/server/auth/provider.js';
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import type {
+  OAuthClientInformationFull,
+  OAuthTokenRevocationRequest,
+  OAuthTokens,
+} from '@modelcontextprotocol/sdk/shared/auth.js';
+import type { Response } from 'express';
+import { isLocalHost } from './config.js';
+import { JsonStore } from './store.js';
+
+export const PENDING_TTL_MS = 10 * 60 * 1000;
+export const CODE_TTL_MS = 5 * 60 * 1000;
+export const ACCESS_TTL_MS = 60 * 60 * 1000;
+export const REFRESH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const DEFAULT_SCOPES = ['mcp'];
+
+export interface PendingRequest {
+  clientId: string;
+  clientName?: string;
+  redirectUri: string;
+  codeChallenge: string;
+  state?: string;
+  scopes: string[];
+  resource?: string;
+  expiresAt: number;
+}
+
+interface IssuedCode {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  scopes: string[];
+  resource?: string;
+  expiresAt: number;
+}
+
+interface TokenRecord {
+  clientId: string;
+  scopes: string[];
+  resource?: string;
+  expiresAt: number;
+}
+
+interface TokenFile {
+  access: Record<string, TokenRecord>;
+  refresh: Record<string, TokenRecord>;
+}
+
+type ClientFile = Record<string, OAuthClientInformationFull>;
+
+const randomToken = (): string => randomBytes(32).toString('base64url');
+const hash = (token: string): string =>
+  createHash('sha256').update(token).digest('hex');
+
+export interface ConnectorOAuthProviderOptions {
+  dataDir: string;
+  allowedRedirectHosts: string[];
+  now?: () => number;
+}
+
+export class ConnectorOAuthProvider implements OAuthServerProvider {
+  private readonly now: () => number;
+  private readonly allowedRedirectHosts: Set<string>;
+  private readonly clients: JsonStore<ClientFile>;
+  // Uncached: the admin CLI may revoke tokens while the server runs.
+  private readonly tokens: JsonStore<TokenFile>;
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly codes = new Map<string, IssuedCode>();
+
+  constructor(options: ConnectorOAuthProviderOptions) {
+    this.now = options.now ?? Date.now;
+    this.allowedRedirectHosts = new Set(
+      options.allowedRedirectHosts.map((h) => h.toLowerCase()),
+    );
+    this.clients = new JsonStore<ClientFile>(
+      options.dataDir,
+      'clients.json',
+      () => ({}),
+    );
+    this.tokens = new JsonStore<TokenFile>(
+      options.dataDir,
+      'tokens.json',
+      () => ({ access: {}, refresh: {} }),
+      { cache: false },
+    );
+  }
+
+  get clientsStore(): OAuthRegisteredClientsStore {
+    return {
+      getClient: (clientId) => this.clients.read()[clientId],
+      registerClient: (client) => {
+        for (const uri of client.redirect_uris) this.assertRedirectAllowed(uri);
+        const full = client as OAuthClientInformationFull;
+        this.clients.update((all) => {
+          all[full.client_id] = full;
+        });
+        return full;
+      },
+    };
+  }
+
+  private assertRedirectAllowed(uri: string): void {
+    let url: URL;
+    try {
+      url = new URL(uri);
+    } catch {
+      throw new InvalidClientMetadataError(`Invalid redirect_uri: ${uri}`);
+    }
+    const host = url.hostname.toLowerCase();
+    const local = isLocalHost(host);
+    const schemeOk =
+      url.protocol === 'https:' || (local && url.protocol === 'http:');
+    if (!schemeOk || !this.allowedRedirectHosts.has(host)) {
+      throw new InvalidClientMetadataError(
+        `redirect_uri not allowed by this server: ${uri}`,
+      );
+    }
+  }
+
+  async authorize(
+    client: OAuthClientInformationFull,
+    params: AuthorizationParams,
+    res: Response,
+  ): Promise<void> {
+    this.sweep();
+    const id = randomToken();
+    this.pending.set(id, {
+      clientId: client.client_id,
+      clientName: client.client_name,
+      redirectUri: params.redirectUri,
+      codeChallenge: params.codeChallenge,
+      state: params.state,
+      scopes: params.scopes?.length ? params.scopes : DEFAULT_SCOPES,
+      resource: params.resource?.href,
+      expiresAt: this.now() + PENDING_TTL_MS,
+    });
+    res.redirect(302, `/passkey/login?req=${encodeURIComponent(id)}`);
+  }
+
+  getPendingRequest(id: string): PendingRequest | undefined {
+    const request = this.pending.get(id);
+    if (!request) return undefined;
+    if (request.expiresAt <= this.now()) {
+      this.pending.delete(id);
+      return undefined;
+    }
+    return request;
+  }
+
+  /** Called after a verified passkey assertion. Returns the redirect URL. */
+  completeAuthorization(id: string): string {
+    const request = this.getPendingRequest(id);
+    if (!request)
+      throw new InvalidRequestError('Authorization request expired');
+    this.pending.delete(id);
+    const code = randomToken();
+    this.codes.set(code, {
+      clientId: request.clientId,
+      redirectUri: request.redirectUri,
+      codeChallenge: request.codeChallenge,
+      scopes: request.scopes,
+      resource: request.resource,
+      expiresAt: this.now() + CODE_TTL_MS,
+    });
+    const target = new URL(request.redirectUri);
+    target.searchParams.set('code', code);
+    if (request.state !== undefined)
+      target.searchParams.set('state', request.state);
+    return target.href;
+  }
+
+  private lookupCode(
+    client: OAuthClientInformationFull,
+    code: string,
+  ): IssuedCode {
+    const issued = this.codes.get(code);
+    if (!issued || issued.clientId !== client.client_id) {
+      throw new InvalidGrantError('Invalid authorization code');
+    }
+    if (issued.expiresAt <= this.now()) {
+      this.codes.delete(code);
+      throw new InvalidGrantError('Authorization code expired');
+    }
+    return issued;
+  }
+
+  async challengeForAuthorizationCode(
+    client: OAuthClientInformationFull,
+    authorizationCode: string,
+  ): Promise<string> {
+    return this.lookupCode(client, authorizationCode).codeChallenge;
+  }
+
+  async exchangeAuthorizationCode(
+    client: OAuthClientInformationFull,
+    authorizationCode: string,
+    _codeVerifier?: string,
+    redirectUri?: string,
+  ): Promise<OAuthTokens> {
+    const issued = this.lookupCode(client, authorizationCode);
+    this.codes.delete(authorizationCode);
+    if (redirectUri !== undefined && redirectUri !== issued.redirectUri) {
+      throw new InvalidGrantError('redirect_uri does not match');
+    }
+    return this.issueTokens(issued);
+  }
+
+  async exchangeRefreshToken(
+    client: OAuthClientInformationFull,
+    refreshToken: string,
+  ): Promise<OAuthTokens> {
+    const key = hash(refreshToken);
+    let record: TokenRecord | undefined;
+    this.tokens.update((file) => {
+      record = file.refresh[key];
+      delete file.refresh[key];
+    });
+    if (!record || record.clientId !== client.client_id) {
+      throw new InvalidGrantError('Invalid refresh token');
+    }
+    if (record.expiresAt <= this.now()) {
+      throw new InvalidGrantError('Refresh token expired');
+    }
+    return this.issueTokens(record);
+  }
+
+  private issueTokens(grant: {
+    clientId: string;
+    scopes: string[];
+    resource?: string;
+  }): OAuthTokens {
+    const access = randomToken();
+    const refresh = randomToken();
+    const now = this.now();
+    const base = {
+      clientId: grant.clientId,
+      scopes: grant.scopes,
+      resource: grant.resource,
+    };
+    this.tokens.update((file) => {
+      this.prune(file, now);
+      file.access[hash(access)] = { ...base, expiresAt: now + ACCESS_TTL_MS };
+      file.refresh[hash(refresh)] = {
+        ...base,
+        expiresAt: now + REFRESH_TTL_MS,
+      };
+    });
+    return {
+      access_token: access,
+      token_type: 'Bearer',
+      expires_in: ACCESS_TTL_MS / 1000,
+      refresh_token: refresh,
+      scope: grant.scopes.join(' '),
+    };
+  }
+
+  async verifyAccessToken(token: string): Promise<AuthInfo> {
+    const record = this.tokens.read().access[hash(token)];
+    if (!record || record.expiresAt <= this.now()) {
+      throw new InvalidTokenError('Invalid or expired access token');
+    }
+    return {
+      token,
+      clientId: record.clientId,
+      scopes: record.scopes,
+      expiresAt: Math.floor(record.expiresAt / 1000),
+      resource: record.resource ? new URL(record.resource) : undefined,
+    };
+  }
+
+  async revokeToken(
+    client: OAuthClientInformationFull,
+    request: OAuthTokenRevocationRequest,
+  ): Promise<void> {
+    const key = hash(request.token);
+    this.tokens.update((file) => {
+      for (const bucket of [file.access, file.refresh]) {
+        if (bucket[key]?.clientId === client.client_id) delete bucket[key];
+      }
+    });
+  }
+
+  /** Drops every token. Returns how many were removed. */
+  revokeAllTokens(): number {
+    let count = 0;
+    this.tokens.update((file) => {
+      count =
+        Object.keys(file.access).length + Object.keys(file.refresh).length;
+      file.access = {};
+      file.refresh = {};
+    });
+    return count;
+  }
+
+  private prune(file: TokenFile, now: number): void {
+    for (const bucket of [file.access, file.refresh]) {
+      for (const [key, record] of Object.entries(bucket)) {
+        if (record.expiresAt <= now) delete bucket[key];
+      }
+    }
+  }
+
+  private sweep(): void {
+    const now = this.now();
+    for (const [id, request] of this.pending) {
+      if (request.expiresAt <= now) this.pending.delete(id);
+    }
+    for (const [code, issued] of this.codes) {
+      if (issued.expiresAt <= now) this.codes.delete(code);
+    }
+  }
+}
