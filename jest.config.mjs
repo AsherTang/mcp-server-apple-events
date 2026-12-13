@@ -31,6 +31,11 @@ export default {
     '!src/**/__mocks__/**',
     '!src/**/__fixtures__/**',
     '!src/utils/projectUtils.ts', // Excluded: import.meta.url line cannot be tested in Jest
+    // Thin wiring for the remote connector (process entry, admin CLI, ESM-only
+    // WebAuthn import); the logic they call is covered by src/http tests.
+    '!src/http/main.ts',
+    '!src/http/admin.ts',
+    '!src/http/webauthn.ts',
   ],
   coveragePathIgnorePatterns: ['/node_modules/', '/dist/'],
   coverageReporters: ['text', 'text-summary', 'html'],
