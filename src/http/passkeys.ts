@@ -105,6 +105,18 @@ export class PasskeyService {
     return token;
   }
 
+  private consumeEnrollToken(tokenHash: string): EnrollToken {
+    let entry: EnrollToken | undefined;
+    const now = this.now();
+    this.enrollTokens.update((all) => {
+      const found = all[tokenHash];
+      delete all[tokenHash];
+      if (found && found.expiresAt > now) entry = found;
+    });
+    if (!entry) throw new Error('Enrollment link is invalid or expired');
+    return entry;
+  }
+
   private validEnrollToken(tokenHash: string): EnrollToken {
     const entry = this.enrollTokens.read()[tokenHash];
     if (!entry || entry.expiresAt <= this.now()) {
@@ -144,14 +156,27 @@ export class PasskeyService {
   ): Promise<StoredPasskey> {
     const flow = this.takeFlow(flowId);
     if (!flow?.enrollHash) throw new Error('Enrollment session expired');
-    const entry = this.validEnrollToken(flow.enrollHash);
-    const result = await this.options.lib.verifyRegistrationResponse({
-      response,
-      expectedChallenge: flow.challenge,
-      expectedOrigin: this.options.origin,
-      expectedRPID: this.options.rpId,
-      requireUserVerification: true,
-    });
+    const enrollHash = flow.enrollHash;
+    // Consume the link before the async verification so parallel attempts
+    // with one link cannot both register; restore it if this attempt fails.
+    const entry = this.consumeEnrollToken(enrollHash);
+    let result: Awaited<ReturnType<WebAuthnLib['verifyRegistrationResponse']>>;
+    try {
+      result = await this.options.lib.verifyRegistrationResponse({
+        response,
+        expectedChallenge: flow.challenge,
+        expectedOrigin: this.options.origin,
+        expectedRPID: this.options.rpId,
+        requireUserVerification: true,
+      });
+      if (!result.verified) throw new Error('Passkey registration failed');
+    } catch (error) {
+      this.enrollTokens.update((all) => {
+        all[enrollHash] = entry;
+      });
+      throw error;
+    }
+    // Re-narrow for the type checker (the try block already threw otherwise).
     if (!result.verified) throw new Error('Passkey registration failed');
     const { credential } = result.registrationInfo;
     const stored: StoredPasskey = {
@@ -162,9 +187,6 @@ export class PasskeyService {
       name: entry.name,
       createdAt: new Date(this.now()).toISOString(),
     };
-    this.enrollTokens.update((all) => {
-      delete all[flow.enrollHash!];
-    });
     this.credentials.update((all) => {
       const index = all.findIndex((p) => p.id === stored.id);
       if (index >= 0) all.splice(index, 1);

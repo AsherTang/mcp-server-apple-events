@@ -12,7 +12,8 @@ export interface ConnectorConfig {
   host: string;
   port: number;
   dataDir: string;
-  allowedRedirectHosts: string[];
+  /** Exact OAuth callback URLs clients may register (loopback: any port). */
+  allowedRedirectUris: string[];
   requireWriteConfirmation: boolean;
 }
 
@@ -37,13 +38,20 @@ export function loadConfig(
     throw new Error(`CONNECTOR_PORT is invalid: ${env.CONNECTOR_PORT}`);
   }
 
-  const allowedRedirectHosts = (
-    env.CONNECTOR_ALLOWED_REDIRECT_HOSTS ??
-    'claude.ai,claude.com,localhost,127.0.0.1'
+  const allowedRedirectUris = (
+    env.CONNECTOR_ALLOWED_REDIRECT_URIS ??
+    'https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback'
   )
     .split(',')
-    .map((h) => h.trim().toLowerCase())
+    .map((u) => u.trim())
     .filter(Boolean);
+  for (const uri of allowedRedirectUris) {
+    if (!URL.canParse(uri) || !/^https?:$/.test(new URL(uri).protocol)) {
+      throw new Error(
+        `CONNECTOR_ALLOWED_REDIRECT_URIS has an invalid URL: ${uri}`,
+      );
+    }
+  }
 
   return {
     publicUrl,
@@ -52,7 +60,7 @@ export function loadConfig(
     dataDir:
       env.CONNECTOR_DATA_DIR?.trim() ||
       join(home, 'Library', 'Application Support', 'apple-events-connector'),
-    allowedRedirectHosts,
+    allowedRedirectUris,
     requireWriteConfirmation:
       env.CONNECTOR_REQUIRE_WRITE_CONFIRMATION === 'true',
   };

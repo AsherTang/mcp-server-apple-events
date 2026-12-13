@@ -15,6 +15,7 @@ import {
 } from './oauthProvider.js';
 
 const CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
+const RESOURCE = 'https://mini.example.ts.net/mcp';
 
 function setup() {
   const dataDir = mkdtempSync(join(tmpdir(), 'oauth-'));
@@ -22,7 +23,8 @@ function setup() {
   const make = () =>
     new ConnectorOAuthProvider({
       dataDir,
-      allowedRedirectHosts: ['claude.ai', 'claude.com', 'localhost'],
+      allowedRedirectUris: [CALLBACK, 'http://localhost/callback'],
+      resourceUrl: new URL(RESOURCE),
       now: () => clock,
     });
   const provider = make();
@@ -82,6 +84,27 @@ async function issueTokens(
   return provider.exchangeAuthorizationCode(client, code, undefined, CALLBACK);
 }
 
+async function authorizeWith(
+  provider: ConnectorOAuthProvider,
+  client: OAuthClientInformationFull,
+  extra: Record<string, unknown>,
+) {
+  const res = fakeRes();
+  await provider.authorize(
+    client,
+    { codeChallenge: 'c', redirectUri: CALLBACK, ...extra },
+    res,
+  );
+  const reqId = new URL(
+    res.redirect.mock.calls[0]![1] as string,
+    'https://x',
+  ).searchParams.get('req')!;
+  const code = new URL(provider.completeAuthorization(reqId)).searchParams.get(
+    'code',
+  )!;
+  return provider.exchangeAuthorizationCode(client, code, undefined, CALLBACK);
+}
+
 describe('client registration', () => {
   it('accepts the Claude callback', async () => {
     const { provider } = setup();
@@ -97,6 +120,8 @@ describe('client registration', () => {
     'https://evil.com/cb',
     'http://claude.ai/cb',
     'https://claude.ai.evil.com/cb',
+    'https://claude.ai/some/other/path',
+    'https://claude.ai/api/mcp/auth_callback#frag',
   ])('rejects %s', async (uri) => {
     const { provider } = setup();
     await expect(register(provider, uri)).rejects.toBeInstanceOf(
@@ -104,10 +129,10 @@ describe('client registration', () => {
     );
   });
 
-  it('accepts http on localhost for local tooling', async () => {
+  it('accepts an allow-listed loopback callback on any port', async () => {
     const { provider } = setup();
     await expect(
-      register(provider, 'http://localhost:6274/cb'),
+      register(provider, 'http://localhost:6274/callback'),
     ).resolves.toBeDefined();
   });
 
@@ -377,4 +402,38 @@ it('treats stored client secrets as non-expiring', async () => {
     (await provider.clientsStore.getClient(client.client_id))
       ?.client_secret_expires_at,
   ).toBe(0);
+});
+
+describe('scope and resource binding', () => {
+  it('grants only the mcp scope whatever is requested', async () => {
+    const { provider } = setup();
+    const tokens = await authorizeWith(provider, await register(provider), {
+      scopes: ['mcp', 'admin'],
+    });
+    expect(tokens.scope).toBe('mcp');
+  });
+
+  it('refuses an authorization for another resource', async () => {
+    const { provider } = setup();
+    const client = await register(provider);
+    await expect(
+      provider.authorize(
+        client,
+        {
+          codeChallenge: 'c',
+          redirectUri: CALLBACK,
+          resource: new URL('https://evil.example/mcp'),
+        },
+        fakeRes(),
+      ),
+    ).rejects.toThrow(/resource/i);
+  });
+
+  it('binds tokens to the configured resource when none was requested', async () => {
+    const { provider } = setup();
+    const tokens = await authorizeWith(provider, await register(provider), {});
+    expect(
+      (await provider.verifyAccessToken(tokens.access_token)).resource?.href,
+    ).toBe(RESOURCE);
+  });
 });

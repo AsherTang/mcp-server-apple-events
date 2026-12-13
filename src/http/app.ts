@@ -9,8 +9,8 @@ import {
   getOAuthProtectedResourceMetadataUrl,
   mcpAuthRouter,
 } from '@modelcontextprotocol/sdk/server/auth/router.js';
-import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
-import type { ErrorRequestHandler, Express } from 'express';
+import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
+import express, { type ErrorRequestHandler, type Express } from 'express';
 import { createServer } from '../server/server.js';
 import type { ConnectorConfig } from './config.js';
 import { McpSessions } from './mcpSessions.js';
@@ -37,10 +37,14 @@ export function createConnectorApp(deps: ConnectorAppDeps): {
   close(): Promise<void>;
 } {
   const { config, provider } = deps;
-  const app = createMcpExpressApp({
-    host: config.host,
-    allowedHosts: [config.publicUrl.hostname, 'localhost', '127.0.0.1'],
-  });
+  // Same guard as the SDK's createMcpExpressApp, but with our own body
+  // parsers so the stricter /passkey limit actually applies.
+  const app = express();
+  app.use(
+    hostHeaderValidation([config.publicUrl.hostname, 'localhost', '127.0.0.1']),
+  );
+  app.use('/passkey', express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '1mb' }));
   // Funnel terminates TLS locally and forwards from loopback; trust it so
   // rate limits key on the real client address.
   app.set('trust proxy', 'loopback');
@@ -84,6 +88,7 @@ export function createConnectorApp(deps: ConnectorAppDeps): {
     requireBearerAuth({
       verifier: provider,
       resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(mcpUrl),
+      expectedResource: mcpUrl,
     }),
     sessions.handle,
   );

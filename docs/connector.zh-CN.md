@@ -28,7 +28,7 @@ scripts/connector/install.sh
 这个脚本会：
 
 - 首次运行时生成 `~/.config/apple-events-connector.env`。公网地址自动取自 Tailscale，也可以作为第一个参数传入。
-- 只编译 TypeScript，不重新编译 `bin/event`。重新编译会改变它的签名，可能让 macOS 已授予的日历 / 提醒权限失效。
+- 先编译到临时目录，成功后才替换 `dist`，构建失败不会影响正在运行的服务。只编译 TypeScript，不重新编译 `bin/event`。重新编译会改变它的签名，可能让 macOS 已授予的日历 / 提醒权限失效。
 - 安装并启动 LaunchAgent `com.ashertang.apple-events-connector`：登录后自动启动，崩溃后自动拉起。
 - 执行 `tailscale funnel --bg 3030`。这个配置会持久保存，重启后依然有效。
 
@@ -82,7 +82,7 @@ Claude → 设置 → 连接器 → 添加自定义连接器：
 | `CONNECTOR_PORT` | `3030` | |
 | `CONNECTOR_HOST` | `127.0.0.1` | 只监听本机 |
 | `CONNECTOR_DATA_DIR` | 见上 | |
-| `CONNECTOR_ALLOWED_REDIRECT_HOSTS` | `claude.ai,claude.com,localhost,127.0.0.1` | 允许的 OAuth 回调主机 |
+| `CONNECTOR_ALLOWED_REDIRECT_URIS` | `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback` | 允许注册的 OAuth 回调地址（精确匹配路径；`http://localhost/...` 条目匹配任意端口，用于本地调试） |
 | `CONNECTOR_REQUIRE_WRITE_CONFIRMATION` | `false` | 设为 `true` 时，每次写操作都要通过 MCP 表单确认 |
 
 修改后运行 `launchctl kickstart -k gui/$UID/com.ashertang.apple-events-connector`。
@@ -93,7 +93,8 @@ Claude → 设置 → 连接器 → 添加自定义连接器：
 - 服务只监听 127.0.0.1，公网流量只能经过 Funnel 进来。Host 头只接受公网域名和 localhost。
 - passkey 相关接口按 IP 限流（每分钟 30 次），内存中的待处理请求、注册客户端数量都有上限；从未完成登录的客户端 24 小时后自动清理。
 - `/mcp` 必须带有效的 Bearer 令牌。令牌只能通过 passkey 登录拿到，passkey 要求用户验证（Touch ID 或 1Password 解锁）。
-- 动态注册的客户端，回调地址只能指向 claude.ai / claude.com（或本机）。
+- 动态注册的客户端，回调地址只能是 Claude 的 `/api/mcp/auth_callback`；授权页会显示授权后返回到哪个网站，不是你刚发起的连接就关掉页面。
+- 令牌只对本服务的 `/mcp` 有效（resource 绑定），权限范围固定为 `mcp`。
 - 日历和提醒的内容会被当作不可信数据交给 Claude，与原版行为一致。
 
 ## 常见问题

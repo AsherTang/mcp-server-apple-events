@@ -381,3 +381,5 @@ _.seed
 *.db-wal
 *.db-journal
 .git-agent/config.local.yml
+dist.new/
+dist.old/

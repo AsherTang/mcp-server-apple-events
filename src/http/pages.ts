@@ -84,12 +84,17 @@ button.addEventListener('click', async () => {
 });
 `;
 
-export function loginPage(reqId: string, clientName?: string): string {
+export function loginPage(
+  reqId: string,
+  clientName: string | undefined,
+  returnHost: string,
+): string {
   const who = clientName ? escapeHtml(clientName) : '一个应用';
   return layout(
     '登录 Apple Events Connector',
     `<h1>授权访问提醒事项和日历</h1>
 <p>${who} 请求访问这台 Mac 上的提醒事项和日历。用你的 passkey 确认是你本人。</p>
+<p>授权后将返回 <strong>${escapeHtml(returnHost)}</strong>。如果这不是你刚刚在 Claude 里发起的连接，请关闭此页面。</p>
 <button id="go" type="button">用 passkey 登录</button>
 <div id="status" role="status"></div>`,
     ceremonyScript({

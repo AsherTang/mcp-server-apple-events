@@ -15,11 +15,12 @@ let server: Server;
 let base: string;
 let provider: ConnectorOAuthProvider;
 let closeApp: () => Promise<void>;
+let dataDir: string;
 let logged: string[];
 
 beforeEach(async () => {
   logged = [];
-  const dataDir = mkdtempSync(join(tmpdir(), 'app-'));
+  dataDir = mkdtempSync(join(tmpdir(), 'app-'));
   // Listen first so publicUrl can carry the real port.
   const { createServer } = await import('node:http');
   server = createServer();
@@ -32,12 +33,13 @@ beforeEach(async () => {
     host: '127.0.0.1',
     port: 0,
     dataDir,
-    allowedRedirectHosts: ['claude.ai'],
+    allowedRedirectUris: [CALLBACK],
     requireWriteConfirmation: false,
   };
   provider = new ConnectorOAuthProvider({
     dataDir,
-    allowedRedirectHosts: config.allowedRedirectHosts,
+    allowedRedirectUris: config.allowedRedirectUris,
+    resourceUrl: new URL('/mcp', config.publicUrl),
   });
   const { app, close } = createConnectorApp({
     config,
@@ -273,4 +275,39 @@ it('answers malformed requests without leaking stack traces and logs the error',
   expect(text).not.toMatch(/\bat .*\.(js|ts):\d+/);
   expect(text).not.toContain('/Volumes/');
   expect(logged.join('\n')).toMatch(/SyntaxError/);
+});
+
+it('limits passkey request bodies to 64 kB', async () => {
+  const res = await fetch(`${base}/passkey/login/options`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ req: 'x'.repeat(70 * 1024) }),
+  });
+  expect(res.status).toBe(413);
+});
+
+it('rejects tokens issued for another resource', async () => {
+  const other = new ConnectorOAuthProvider({
+    dataDir,
+    allowedRedirectUris: [CALLBACK],
+    resourceUrl: new URL('https://other.example/mcp'),
+  });
+  const client = await other.clientsStore.registerClient!({
+    client_id: 'other-client',
+    client_id_issued_at: 1,
+    redirect_uris: [CALLBACK],
+    token_endpoint_auth_method: 'none',
+  } as never);
+  let location = '';
+  await other.authorize(client, { codeChallenge: 'c', redirectUri: CALLBACK }, {
+    redirect: (_s: number, l: string) => {
+      location = l;
+    },
+  } as never);
+  const reqId = new URL(location, base).searchParams.get('req')!;
+  const code = new URL(other.completeAuthorization(reqId)).searchParams.get(
+    'code',
+  )!;
+  const { access_token } = await other.exchangeAuthorizationCode(client, code);
+  expect((await initialize(access_token)).status).toBe(401);
 });

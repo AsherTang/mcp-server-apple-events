@@ -14,6 +14,7 @@ import {
   InvalidClientMetadataError,
   InvalidGrantError,
   InvalidRequestError,
+  InvalidTargetError,
   InvalidTokenError,
   TooManyRequestsError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
@@ -86,13 +87,27 @@ const hash = (token: string): string =>
 
 export interface ConnectorOAuthProviderOptions {
   dataDir: string;
-  allowedRedirectHosts: string[];
+  /** Exact callback URLs; loopback entries match any port. */
+  allowedRedirectUris: string[];
+  /** The protected resource (the /mcp URL) every token is bound to. */
+  resourceUrl?: URL;
   now?: () => number;
 }
 
+/** Same resource URL, ignoring fragment and one trailing slash. */
+const sameResource = (a: URL, b: URL): boolean => {
+  const norm = (u: URL) => {
+    const copy = new URL(u.href);
+    copy.hash = '';
+    return copy.href.replace(/\/$/, '');
+  };
+  return norm(a) === norm(b);
+};
+
 export class ConnectorOAuthProvider implements OAuthServerProvider {
   private readonly now: () => number;
-  private readonly allowedRedirectHosts: Set<string>;
+  private readonly allowedRedirectUris: URL[];
+  private readonly resourceUrl?: URL;
   private readonly clients: JsonStore<ClientFile>;
   // Uncached: the admin CLI may revoke tokens while the server runs.
   private readonly tokens: JsonStore<TokenFile>;
@@ -101,9 +116,10 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
 
   constructor(options: ConnectorOAuthProviderOptions) {
     this.now = options.now ?? Date.now;
-    this.allowedRedirectHosts = new Set(
-      options.allowedRedirectHosts.map((h) => h.toLowerCase()),
+    this.allowedRedirectUris = options.allowedRedirectUris.map(
+      (u) => new URL(u),
     );
+    this.resourceUrl = options.resourceUrl;
     this.clients = new JsonStore<ClientFile>(
       options.dataDir,
       'clients.json',
@@ -162,11 +178,18 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
     } catch {
       throw new InvalidClientMetadataError(`Invalid redirect_uri: ${uri}`);
     }
-    const host = url.hostname.toLowerCase();
-    const local = isLocalHost(host);
-    const schemeOk =
-      url.protocol === 'https:' || (local && url.protocol === 'http:');
-    if (!schemeOk || !this.allowedRedirectHosts.has(host)) {
+    const local = isLocalHost(url.hostname);
+    const allowed =
+      !url.hash &&
+      (url.protocol === 'https:' || (local && url.protocol === 'http:')) &&
+      this.allowedRedirectUris.some(
+        (entry) =>
+          entry.protocol === url.protocol &&
+          entry.hostname === url.hostname &&
+          entry.pathname === url.pathname &&
+          (local || entry.port === url.port),
+      );
+    if (!allowed) {
       throw new InvalidClientMetadataError(
         `redirect_uri not allowed by this server: ${uri}`,
       );
@@ -178,6 +201,13 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: Response,
   ): Promise<void> {
+    if (
+      params.resource &&
+      this.resourceUrl &&
+      !sameResource(params.resource, this.resourceUrl)
+    ) {
+      throw new InvalidTargetError(`Unknown resource: ${params.resource.href}`);
+    }
     this.sweep();
     while (this.pending.size >= MAX_PENDING_REQUESTS) {
       const oldest = this.pending.keys().next().value as string;
@@ -190,8 +220,9 @@ export class ConnectorOAuthProvider implements OAuthServerProvider {
       redirectUri: params.redirectUri,
       codeChallenge: params.codeChallenge,
       state: params.state,
-      scopes: params.scopes?.length ? params.scopes : DEFAULT_SCOPES,
-      resource: params.resource?.href,
+      // Only one scope exists; never grant anything that was merely asked for.
+      scopes: DEFAULT_SCOPES,
+      resource: (params.resource ?? this.resourceUrl)?.href,
       expiresAt: this.now() + PENDING_TTL_MS,
     });
     res.redirect(302, `/passkey/login?req=${encodeURIComponent(id)}`);

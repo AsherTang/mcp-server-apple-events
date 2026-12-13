@@ -11,11 +11,9 @@ describe('loadConfig', () => {
     expect(config.dataDir).toBe(
       '/Users/me/Library/Application Support/apple-events-connector',
     );
-    expect(config.allowedRedirectHosts).toEqual([
-      'claude.ai',
-      'claude.com',
-      'localhost',
-      '127.0.0.1',
+    expect(config.allowedRedirectUris).toEqual([
+      'https://claude.ai/api/mcp/auth_callback',
+      'https://claude.com/api/mcp/auth_callback',
     ]);
     expect(config.requireWriteConfirmation).toBe(false);
   });
@@ -47,7 +45,8 @@ describe('loadConfig', () => {
         CONNECTOR_PORT: '4000',
         CONNECTOR_HOST: '0.0.0.0',
         CONNECTOR_DATA_DIR: '/tmp/x',
-        CONNECTOR_ALLOWED_REDIRECT_HOSTS: ' a.com, b.com ,',
+        CONNECTOR_ALLOWED_REDIRECT_URIS:
+          ' https://a.com/cb, http://localhost/cb ,',
         CONNECTOR_REQUIRE_WRITE_CONFIRMATION: 'true',
       },
       '/h',
@@ -55,7 +54,10 @@ describe('loadConfig', () => {
     expect(config.port).toBe(4000);
     expect(config.host).toBe('0.0.0.0');
     expect(config.dataDir).toBe('/tmp/x');
-    expect(config.allowedRedirectHosts).toEqual(['a.com', 'b.com']);
+    expect(config.allowedRedirectUris).toEqual([
+      'https://a.com/cb',
+      'http://localhost/cb',
+    ]);
     expect(config.requireWriteConfirmation).toBe(true);
   });
 
@@ -64,4 +66,16 @@ describe('loadConfig', () => {
       /CONNECTOR_PORT/,
     );
   });
+});
+
+it('rejects a malformed redirect allow-list entry', () => {
+  expect(() =>
+    loadConfig(
+      {
+        CONNECTOR_PUBLIC_URL: 'https://mini.example.ts.net',
+        CONNECTOR_ALLOWED_REDIRECT_URIS: 'claude.ai',
+      },
+      '/h',
+    ),
+  ).toThrow(/CONNECTOR_ALLOWED_REDIRECT_URIS/);
 });

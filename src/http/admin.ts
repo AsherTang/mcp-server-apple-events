@@ -52,7 +52,8 @@ switch (command) {
       // Tokens issued with the removed passkey would otherwise live on.
       const revoked = new ConnectorOAuthProvider({
         dataDir: config.dataDir,
-        allowedRedirectHosts: config.allowedRedirectHosts,
+        allowedRedirectUris: config.allowedRedirectUris,
+        resourceUrl: new URL('/mcp', config.publicUrl),
       }).revokeAllTokens();
       out(
         `已删除 ${args[1]}，并撤销了 ${revoked} 个令牌（Claude 需要用剩下的 passkey 重新登录）。`,
@@ -72,7 +73,8 @@ switch (command) {
   case 'revoke-tokens': {
     const provider = new ConnectorOAuthProvider({
       dataDir: config.dataDir,
-      allowedRedirectHosts: config.allowedRedirectHosts,
+      allowedRedirectUris: config.allowedRedirectUris,
+      resourceUrl: new URL('/mcp', config.publicUrl),
     });
     out(
       `已撤销 ${provider.revokeAllTokens()} 个令牌。Claude 下次调用时需要重新用 passkey 登录。`,

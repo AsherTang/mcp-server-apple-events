@@ -12,41 +12,71 @@ LABEL="com.ashertang.apple-events-connector"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG="$HOME/Library/Logs/apple-events-connector.log"
 ENV_FILE="$HOME/.config/apple-events-connector.env"
-TAILSCALE="${TAILSCALE:-/Applications/Tailscale.app/Contents/MacOS/Tailscale}"
-NODE="$(command -v node)"
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
+# XML-escape a value for the plist (paths may contain & < > ").
+xml() { python3 -c 'import html,sys; sys.stdout.write(html.escape(sys.argv[1]))' "$1"; }
+env_value() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- || true; }
+
+# 0. Preconditions — checked before anything is changed.
+NODE="$(command -v node || true)"
+[[ -n "$NODE" ]] || die "node not found on PATH. Install it with: brew install node"
+command -v pnpm >/dev/null || die "pnpm not found on PATH. Install it with: brew install pnpm"
+
+TAILSCALE="${TAILSCALE:-}"
+if [[ -z "$TAILSCALE" ]]; then
+  if [[ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]]; then
+    TAILSCALE=/Applications/Tailscale.app/Contents/MacOS/Tailscale
+  else
+    TAILSCALE="$(command -v tailscale || true)"
+  fi
+fi
+[[ -n "$TAILSCALE" && -x "$TAILSCALE" ]] ||
+  die "Tailscale CLI not found (set TAILSCALE=/path/to/tailscale). Funnel is required for Claude to reach the connector."
+TS_STATE="$("$TAILSCALE" status --json 2>/dev/null |
+  python3 -c 'import json,sys; print(json.load(sys.stdin).get("BackendState",""))' 2>/dev/null || true)"
+[[ "$TS_STATE" == "Running" ]] ||
+  die "Tailscale is not connected (state: ${TS_STATE:-unknown}). Open the Tailscale app and log in, then re-run."
 
 # 1. Config file (kept across reinstalls).
 if [[ ! -f "$ENV_FILE" ]]; then
   PUBLIC_URL="${1:-}"
-  if [[ -z "$PUBLIC_URL" && -x "$TAILSCALE" ]]; then
+  if [[ -z "$PUBLIC_URL" ]]; then
     DNS="$("$TAILSCALE" status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))')"
     PUBLIC_URL="https://$DNS"
   fi
-  [[ -n "$PUBLIC_URL" ]] || { echo "Pass the public https URL as the first argument." >&2; exit 1; }
   mkdir -p "$(dirname "$ENV_FILE")"
-  umask 077
-  cat > "$ENV_FILE" <<ENV
+  (
+    umask 077
+    cat > "$ENV_FILE" <<ENV
 # Apple Events Connector configuration (read by the LaunchAgent and admin CLI)
 CONNECTOR_PUBLIC_URL=$PUBLIC_URL
 CONNECTOR_PORT=3030
 ENV
+  )
   say "Wrote $ENV_FILE"
 else
   say "Using existing $ENV_FILE"
 fi
-PORT="$(grep -E '^CONNECTOR_PORT=' "$ENV_FILE" | cut -d= -f2)"
+PORT="$(env_value CONNECTOR_PORT)"
 PORT="${PORT:-3030}"
+PUBLIC_URL="$(env_value CONNECTOR_PUBLIC_URL)"
+[[ -n "$PUBLIC_URL" ]] || die "CONNECTOR_PUBLIC_URL is missing from $ENV_FILE"
 
-# 2. Build TypeScript only. bin/event is left untouched on purpose: rebuilding
-#    it changes its code signature and can invalidate macOS Calendar/Reminders
-#    permission grants.
+# 2. Build TypeScript into a fresh directory and swap it in only on success,
+#    so a failed build never leaves the running agent without code.
+#    bin/event is left untouched on purpose: rebuilding it changes its code
+#    signature and can invalidate macOS Calendar/Reminders permission grants.
 say "Building"
 cd "$REPO"
 pnpm install --frozen-lockfile >/dev/null
-pnpm run clean >/dev/null
-pnpm run build:ts >/dev/null
+rm -rf dist.new
+pnpm exec tsc -p tsconfig.build.json --outDir dist.new
+rm -rf dist.old
+[[ -d dist ]] && mv dist dist.old
+mv dist.new dist
+rm -rf dist.old
 
 # 3. LaunchAgent.
 say "Installing LaunchAgent $LABEL"
@@ -59,10 +89,10 @@ cat > "$PLIST" <<PLIST
   <key>Label</key><string>$LABEL</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$NODE</string>
-    <string>$REPO/dist/http/main.js</string>
+    <string>$(xml "$NODE")</string>
+    <string>$(xml "$REPO/dist/http/main.js")</string>
   </array>
-  <key>WorkingDirectory</key><string>$REPO</string>
+  <key>WorkingDirectory</key><string>$(xml "$REPO")</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
@@ -72,16 +102,23 @@ cat > "$PLIST" <<PLIST
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>10</integer>
   <key>ProcessType</key><string>Interactive</string>
-  <key>StandardOutPath</key><string>$LOG</string>
-  <key>StandardErrorPath</key><string>$LOG</string>
+  <key>StandardOutPath</key><string>$(xml "$LOG")</string>
+  <key>StandardErrorPath</key><string>$(xml "$LOG")</string>
 </dict>
 </plist>
 PLIST
+plutil -lint "$PLIST" >/dev/null || die "Generated plist is invalid: $PLIST"
+
 # bootout is asynchronous; bootstrapping before the old job is gone fails
-# with "Bootstrap failed: 5: Input/output error".
+# with "Bootstrap failed: 5: Input/output error". Wait for the old process to
+# exit too, so the health check below is answered by the new one.
+OLD_PID="$(launchctl print "gui/$UID/$LABEL" 2>/dev/null | awk '/^\tpid = /{print $3}' || true)"
 launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
 for _ in $(seq 1 50); do
-  launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1 || break
+  if ! launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1 &&
+    { [[ -z "$OLD_PID" ]] || ! kill -0 "$OLD_PID" 2>/dev/null; }; then
+    break
+  fi
   sleep 0.2
 done
 launchctl bootstrap "gui/$UID" "$PLIST"
@@ -90,31 +127,22 @@ for _ in $(seq 1 20); do
   curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break
   sleep 0.5
 done
-curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null || { echo "Connector did not start; see $LOG" >&2; exit 1; }
+curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null || die "Connector did not start; see $LOG"
 say "Connector is up on 127.0.0.1:$PORT"
 
-# 4. Tailscale Funnel (persists across reboots).
-#    `tailscale funnel` blocks forever when Funnel is not enabled for the
-#    tailnet, so check the node capability first.
-if [[ -x "$TAILSCALE" ]]; then
-  if "$TAILSCALE" status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; sys.exit(0 if any(k == "funnel" or k.endswith("/funnel") for k in (s.get("CapMap") or {})) else 1)'; then
-    if "$TAILSCALE" funnel status 2>/dev/null | grep -q "127.0.0.1:$PORT"; then
-      say "Funnel already routes to port $PORT"
-    elif ! "$TAILSCALE" funnel --bg "$PORT" >/dev/null 2>&1; then
-      # The Mac app only lets admins/operators change serve config.
-      echo "Could not configure Funnel (needs admin rights). Run once:" >&2
-      echo "  sudo \"$TAILSCALE\" funnel --bg $PORT" >&2
-      exit 1
-    fi
-    say "Funnel: $("$TAILSCALE" funnel status 2>/dev/null | grep -m1 https)"
-  else
-    echo "Funnel is not enabled for this tailnet yet. Enable it (and HTTPS certificates) at" >&2
-    echo "  https://login.tailscale.com/admin/acls  (or run: $TAILSCALE funnel $PORT  and open the link it prints)" >&2
-    echo "then re-run this script." >&2
-    exit 1
-  fi
+# 4. Tailscale Funnel (persists across reboots). `tailscale funnel` blocks
+#    forever when Funnel is not enabled for the tailnet, so check first.
+if ! "$TAILSCALE" status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; sys.exit(0 if any(k == "funnel" or k.endswith("/funnel") for k in (s.get("CapMap") or {})) else 1)'; then
+  die "Funnel is not enabled for this tailnet. Run: \"$TAILSCALE\" funnel $PORT  and open the link it prints, then re-run this script."
 fi
+if "$TAILSCALE" funnel status 2>/dev/null | grep -q "127.0.0.1:$PORT"; then
+  say "Funnel already routes to port $PORT"
+elif ! "$TAILSCALE" funnel --bg "$PORT" >/dev/null 2>&1; then
+  # The Mac app only lets admins/operators change serve config.
+  die "Could not configure Funnel (needs an admin account). From an admin account run once:
+  sudo \"$TAILSCALE\" funnel --bg $PORT"
+fi
+say "Funnel: $("$TAILSCALE" funnel status 2>/dev/null | grep -m1 https || echo on)"
 
-PUBLIC_URL="$(grep -E '^CONNECTOR_PUBLIC_URL=' "$ENV_FILE" | cut -d= -f2)"
 say "Connector URL for Claude: ${PUBLIC_URL%/}/mcp"
 say "Logs: $LOG"

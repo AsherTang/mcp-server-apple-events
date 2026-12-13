@@ -30,6 +30,9 @@ export interface PasskeyRouterDeps {
   audit?: (line: string) => void;
 }
 
+export const ENROLL_FAILED =
+  '注册链接无效、已过期或已被使用。请在 Mac 上重新运行 pnpm connector:enroll。';
+export const REGISTER_FAILED = 'passkey 注册失败，请重试。';
 const EXPIRED = '登录请求已过期或无效。请回到 Claude，重新连接这个连接器。';
 
 const html = (res: Response, status: number, body: string) => {
@@ -82,7 +85,11 @@ export function passkeyRouter(deps: PasskeyRouterDeps): Router {
       html(res, 400, messagePage('无法登录', EXPIRED));
       return;
     }
-    html(res, 200, loginPage(reqId, pending.clientName));
+    html(
+      res,
+      200,
+      loginPage(reqId, pending.clientName, new URL(pending.redirectUri).host),
+    );
   });
 
   router.post('/passkey/login/options', async (req, res) => {
@@ -129,11 +136,8 @@ export function passkeyRouter(deps: PasskeyRouterDeps): Router {
         .set('Cache-Control', 'no-store')
         .json(await passkeys.registrationOptions(str(req.body?.token)));
     } catch (error) {
-      jsonError(
-        res,
-        400,
-        error instanceof Error ? error.message : String(error),
-      );
+      audit(`passkey enrollment refused from ${req.ip}: ${error}`);
+      jsonError(res, 400, ENROLL_FAILED);
     }
   });
 
@@ -143,15 +147,13 @@ export function passkeyRouter(deps: PasskeyRouterDeps): Router {
         str(req.body?.flowId),
         req.body?.response,
       );
+      audit(`passkey enrolled from ${req.ip}: ${stored.name}`);
       res
         .set('Cache-Control', 'no-store')
         .json({ ok: true, name: stored.name });
     } catch (error) {
-      jsonError(
-        res,
-        400,
-        error instanceof Error ? error.message : String(error),
-      );
+      audit(`passkey enrollment failed from ${req.ip}: ${error}`);
+      jsonError(res, 400, REGISTER_FAILED);
     }
   });
 

@@ -2,7 +2,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import express from 'express';
 import type { ConnectorOAuthProvider } from './oauthProvider.js';
-import { passkeyRouter } from './passkeyRoutes.js';
+import { ENROLL_FAILED, passkeyRouter } from './passkeyRoutes.js';
 import type { PasskeyService } from './passkeys.js';
 
 const pendingReq = {
@@ -71,6 +71,11 @@ describe('login', () => {
     expect(await res.text()).toContain('已过期');
   });
 
+  it('tells the user where the authorization will return to', async () => {
+    const html = await (await fetch(`${base}/passkey/login?req=good`)).text();
+    expect(html).toContain('claude.ai');
+  });
+
   it('renders the login page with an escaped client name and no-store', async () => {
     const res = await fetch(`${base}/passkey/login?req=good`);
     expect(res.status).toBe(200);
@@ -137,7 +142,26 @@ describe('enrollment', () => {
   it('rejects a bad token', async () => {
     const res = await post('/passkey/enroll/options', { token: 'bad' });
     expect(res.status).toBe(400);
-    expect((await res.json()).error).toMatch(/expired/);
+    expect((await res.json()).error).toBe(ENROLL_FAILED);
+  });
+
+  it('never echoes internal error details to enrollment callers', async () => {
+    deps.passkeys.registrationOptions.mockRejectedValueOnce(
+      new Error(
+        'State file enroll-tokens.json is corrupt; fix or remove /Volumes/x/enroll-tokens.json',
+      ),
+    );
+    const body = await (
+      await post('/passkey/enroll/options', { token: 'tok' })
+    ).text();
+    expect(body).not.toContain('/Volumes/');
+    deps.passkeys.finishRegistration.mockRejectedValueOnce(
+      new Error('boom /Volumes/y'),
+    );
+    const body2 = await (
+      await post('/passkey/enroll/verify', { flowId: 'f2', response: {} })
+    ).text();
+    expect(body2).not.toContain('/Volumes/');
   });
 
   it('registers with a good token', async () => {

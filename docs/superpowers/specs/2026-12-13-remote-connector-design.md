@@ -60,7 +60,7 @@ Claude (云端) ──HTTPS──> Tailscale Funnel :443 ──> 127.0.0.1:3030 
 | `CONNECTOR_PORT` | `3030` | |
 | `CONNECTOR_HOST` | `127.0.0.1` | 只监听本机，外部流量只能经 Funnel 进来 |
 | `CONNECTOR_DATA_DIR` | `~/Library/Application Support/apple-events-connector` | 状态文件目录，权限 0700，文件 0600 |
-| `CONNECTOR_ALLOWED_REDIRECT_HOSTS` | `claude.ai,claude.com,localhost,127.0.0.1` | 动态注册的客户端，其 redirect_uri 主机必须在此列表内 |
+| `CONNECTOR_ALLOWED_REDIRECT_URIS` | `https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback` | 动态注册的客户端，其 redirect_uri 必须精确匹配其中一项（审查后由主机列表收紧为完整回调地址） |
 | `CONNECTOR_REQUIRE_WRITE_CONFIRMATION` | `false` | 透传给 `createServer` |
 
 ### MCP 传输

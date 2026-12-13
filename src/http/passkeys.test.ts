@@ -259,3 +259,41 @@ describe('resource limits', () => {
     expect(service.remove('cred-1')).toBe(true);
   });
 });
+
+it('keeps the enrollment link usable after a failed attempt', async () => {
+  const { service, lib } = setup();
+  lib.verifyRegistrationResponse.mockResolvedValueOnce({
+    verified: false,
+  } as never);
+  const token = service.createEnrollmentToken('x');
+  const { flowId } = await service.registrationOptions(token);
+  await expect(
+    service.finishRegistration(flowId, {} as never),
+  ).rejects.toThrow();
+  await expect(service.registrationOptions(token)).resolves.toBeDefined();
+});
+
+it('registers at most one passkey per enrollment link, even in parallel', async () => {
+  const { service, lib } = setup();
+  const result = (id: string) => ({
+    verified: true,
+    registrationInfo: {
+      credential: { id, publicKey: new Uint8Array([4]), counter: 0 },
+    },
+  });
+  lib.verifyRegistrationResponse
+    .mockImplementationOnce((async () => {
+      await new Promise((r) => setTimeout(r, 10));
+      return result('cred-a');
+    }) as never)
+    .mockResolvedValueOnce(result('cred-b') as never);
+  const token = service.createEnrollmentToken('x');
+  const a = await service.registrationOptions(token);
+  const b = await service.registrationOptions(token);
+  const results = await Promise.allSettled([
+    service.finishRegistration(a.flowId, {} as never),
+    service.finishRegistration(b.flowId, {} as never),
+  ]);
+  expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+  expect(service.list()).toHaveLength(1);
+});

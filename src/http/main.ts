@@ -28,7 +28,8 @@ try {
 
   const provider = new ConnectorOAuthProvider({
     dataDir: config.dataDir,
-    allowedRedirectHosts: config.allowedRedirectHosts,
+    allowedRedirectUris: config.allowedRedirectUris,
+    resourceUrl: new URL('/mcp', config.publicUrl),
   });
   const passkeys = new PasskeyService({
     dataDir: config.dataDir,
