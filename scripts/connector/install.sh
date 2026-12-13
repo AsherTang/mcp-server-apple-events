@@ -77,7 +77,13 @@ cat > "$PLIST" <<PLIST
 </dict>
 </plist>
 PLIST
+# bootout is asynchronous; bootstrapping before the old job is gone fails
+# with "Bootstrap failed: 5: Input/output error".
 launchctl bootout "gui/$UID/$LABEL" 2>/dev/null || true
+for _ in $(seq 1 50); do
+  launchctl print "gui/$UID/$LABEL" >/dev/null 2>&1 || break
+  sleep 0.2
+done
 launchctl bootstrap "gui/$UID" "$PLIST"
 
 for _ in $(seq 1 20); do
@@ -91,8 +97,15 @@ say "Connector is up on 127.0.0.1:$PORT"
 #    `tailscale funnel` blocks forever when Funnel is not enabled for the
 #    tailnet, so check the node capability first.
 if [[ -x "$TAILSCALE" ]]; then
-  if "$TAILSCALE" status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; sys.exit(0 if any(k.endswith("/funnel") for k in (s.get("CapMap") or {})) else 1)'; then
-    "$TAILSCALE" funnel --bg "$PORT" >/dev/null
+  if "$TAILSCALE" status --json | python3 -c 'import json,sys; s=json.load(sys.stdin)["Self"]; sys.exit(0 if any(k == "funnel" or k.endswith("/funnel") for k in (s.get("CapMap") or {})) else 1)'; then
+    if "$TAILSCALE" funnel status 2>/dev/null | grep -q "127.0.0.1:$PORT"; then
+      say "Funnel already routes to port $PORT"
+    elif ! "$TAILSCALE" funnel --bg "$PORT" >/dev/null 2>&1; then
+      # The Mac app only lets admins/operators change serve config.
+      echo "Could not configure Funnel (needs admin rights). Run once:" >&2
+      echo "  sudo \"$TAILSCALE\" funnel --bg $PORT" >&2
+      exit 1
+    fi
     say "Funnel: $("$TAILSCALE" funnel status 2>/dev/null | grep -m1 https)"
   else
     echo "Funnel is not enabled for this tailnet yet. Enable it (and HTTPS certificates) at" >&2
